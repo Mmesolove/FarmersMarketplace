@@ -292,7 +292,7 @@ getProductImages: (productId) => request(`/products/${productId}/images`),
 
   placeOrder:   (body)         => request('/orders', { method: 'POST', body }),
   // params may include: status, page, limit
-  getOrders:    (params = {})  => request(`/orders${toQs(params)}`),
+  getOrderPaymentLink: (id) => request(`/orders/${id}/payment-link`),\n  getOrders:    (params = {})  => request(`/orders${toQs(params)}`),
   getSales:     (params = {})  => request(`/orders/sales${toQs(params)}`),
 
   submitReview: (body)         => request('/reviews', { method: 'POST', body }),

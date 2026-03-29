@@ -304,17 +304,4 @@ async function resolveFederationAddress(address, db) {
   }
 }
 
-module.exports = {
-  isTestnet,
-  server,
-  createWallet,
-  fundTestnetAccount,
-  getBalance,
-  sendPayment,
-  getTransactions,
-  createClaimableBalance,
-  createPreorderClaimableBalance,
-  claimBalance,
-  getContractState,
-  resolveFederationAddress,
-};
+module.exports = {\n  isTestnet,\n  server,\n  createWallet,\n  fundTestnetAccount,\n  getBalance,\n  sendPayment,\n  getTransactions,\n  createClaimableBalance,\n  createPreorderClaimableBalance,\n  claimBalance,\n  getContractState,\n  resolveFederationAddress,\n  generatePaymentLink,\n};

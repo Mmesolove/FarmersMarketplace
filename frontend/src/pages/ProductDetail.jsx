@@ -8,7 +8,7 @@ import { getErrorMessage } from '../utils/errorMessages';
 import { useXlmRate } from '../utils/useXlmRate';
 import StarRating from '../components/StarRating';
 import Spinner from '../components/Spinner';
-import { useTranslation } from 'react-i18next';
+import { useTranslation } from 'react-i18next';\nimport QRCode from 'qrcode.react';
 
 const s = {
   page: { maxWidth: 640, margin: '40px auto', padding: 24 },
@@ -75,7 +75,7 @@ export default function ProductDetail() {
   const [couponCode, setCouponCode] = useState('');
   const [couponResult, setCouponResult] = useState(null); // { discount, final_total, discount_type, discount_value }
   const [couponError, setCouponError] = useState('');
-  const [couponLoading, setCouponLoading] = useState(false);
+  const [couponLoading, setCouponLoading] = useState(false);\n  const [walletPaymentOpen, setWalletPaymentOpen] = useState(false);\n  const [walletOrderId, setWalletOrderId] = useState(null);\n  const [paymentLink, setPaymentLink] = useState('');\n  const [walletLoading, setWalletLoading] = useState(false);\n  const [walletStatus, setWalletStatus] = useState('pending');
 
   const loadReviews = useCallback(async () => {
     try { const res = await api.getProductReviews(id); setReviews(res.data ?? []); }
@@ -137,31 +137,7 @@ export default function ProductDetail() {
     }
   }
 
-  async function handleBuy() {
-    if (!user) return navigate('/login');
-    if (user.role === 'farmer') return setError(t('productDetail.farmersCannotOrder'));
-    if (addresses.length > 0 && !selectedAddressId) return setError(t('productDetail.selectAddress'));
-    setLoading(true);
-    setError('');
-    try {
-      const res = await api.placeOrder({
-        product_id: product.id,
-        quantity: qty,
-        address_id: selectedAddressId || undefined,
-        coupon_code: couponResult ? couponCode.trim() : undefined,
-      });
-      if (useEscrow) {
-        const escrowRes = await api.fundEscrow(res.orderId);
-        setResult({ ...res, escrow: true, balanceId: escrowRes.balanceId });
-      } else {
-        setResult(res);
-      }
-    } catch (e) {
-      setError(getStellarErrorMessage(e) || getErrorMessage(e));
-    } finally {
-      setLoading(false);
-    }
-  }
+async function handleBuy() {\n    if (!user) return navigate('/login');\n    if (user.role === 'farmer') return setError(t('productDetail.farmersCannotOrder'));\n    if (addresses.length > 0 && !selectedAddressId) return setError(t('productDetail.selectAddress'));\n    setLoading(true);\n    setError('');\n    try {\n      const res = await api.placeOrder({\n        product_id: product.id,\n        quantity: qty,\n        address_id: selectedAddressId || undefined,\n        coupon_code: couponResult ? couponCode.trim() : undefined,\n      });\n      if (useEscrow) {\n        const escrowRes = await api.fundEscrow(res.orderId);\n        setResult({ ...res, escrow: true, balanceId: escrowRes.balanceId });\n      } else {\n        setResult(res);\n      }\n    } catch (e) {\n      setError(getStellarErrorMessage(e) || getErrorMessage(e));\n    } finally {\n      setLoading(false);\n    }\n  }\n\n  async function handleWalletPay() {\n    if (!user) return navigate('/login');\n    setWalletLoading(true);\n    try {\n      const orderRes = await api.placeOrder({\n        product_id: product.id,\n        quantity: qty,\n        address_id: selectedAddressId || undefined,\n        coupon_code: couponResult ? couponCode.trim() : undefined,\n      });\n      const linkRes = await api.getOrderPaymentLink(orderRes.orderId);\n      setWalletOrderId(orderRes.orderId);\n      setPaymentLink(linkRes.paymentLink);\n      setWalletStatus('pending');\n      setWalletPaymentOpen(true);\n      // Poll status\n      const interval = setInterval(async () => {\n        try {\n          const ordersRes = await api.getOrders({ product_id: product.id });\n          const order = ordersRes.data.find(o => o.id === orderRes.orderId);\n          if (order && order.status === 'paid') {\n            setWalletStatus('paid');\n            clearInterval(interval);\n          } else if (order && order.status === 'failed') {\n            setWalletStatus('failed');\n            clearInterval(interval);\n          }\n        } catch {}\n      }, 5000);\n      setTimeout(() => clearInterval(interval), 5 * 60 * 1000); // 5 min\n    } catch (e) {\n      setError(getErrorMessage(e));\n    } finally {\n      setWalletLoading(false);\n    }\n  }
 
   async function handleReviewSubmit(e) {
     e.preventDefault();
@@ -366,12 +342,7 @@ export default function ProductDetail() {
                 {t('productDetail.useEscrow')}
               </label>
             )}
-            <button style={{ ...s.btn, position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10 }}
-              onClick={handleBuy} disabled={loading}>
-              {loading && <div className="spinner-sm" style={{ width: 16, height: 16, border: '2px solid rgba(255,255,255,0.3)', borderTopColor: '#fff', borderRadius: '50%', animation: 'spin 0.6s linear infinite' }} />}
-              {loading ? t('productDetail.processing') : `${useEscrow ? t('productDetail.payToEscrow') : t('productDetail.buyNow')} · ${total} XLM`}
-            </button>
-            <style>{`@keyframes spin { to { transform: rotate(360deg); } } .spinner-sm { display: inline-block; }`}</style>
+            <button style={{ ...s.btn, position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, marginBottom: 12 }}\n              onClick={handleBuy} disabled={loading}>\n              {loading && <div className="spinner-sm" style={{ width: 16, height: 16, border: '2px solid rgba(255,255,255,0.3)', borderTopColor: '#fff', borderRadius: '50%', animation: 'spin 0.6s linear infinite' }} />}\n              {loading ? t('productDetail.processing') : `${useEscrow ? t('productDetail.payToEscrow') : t('productDetail.buyNow')} · ${total} XLM`}\n            </button>\n            {user?.role === 'buyer' && (\n              <button style={{ ...s.btn, background: '#1e40af', marginBottom: 12 }} onClick={handleWalletPay} disabled={walletLoading || product.quantity === 0}>\n                {walletLoading ? '...' : `💳 Pay with Stellar Wallet · ${total} XLM`}\n              </button>\n            )}\n            <style>{`@keyframes spin { to { transform: rotate(360deg); } } .spinner-sm { display: inline-block; }`}</style>
           </>
         )}
       </div>
