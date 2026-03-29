@@ -306,6 +306,8 @@ getProductImages: (productId) => request(`/products/${productId}/images`),
   searchProducts: (q) => request(`/products/search?q=${encodeURIComponent(q)}`),
 
   placeOrder: (body) => request('/orders', { method: 'POST', body }),
+  getOrderPaymentLink: (orderId) => request(`/orders/${orderId}/payment-link`),
+  getOrderPaymentLinkQr: (orderId) => `/api/orders/${orderId}/payment-link/qr`,
   getOrders: (params = {}) => request(`/orders${toQs(params)}`),
   getSales: (params = {}) => request(`/orders/sales${toQs(params)}`),
   updateOrderStatus: (id, status) => request(`/orders/${id}/status`, { method: 'PATCH', body: { status } }),
