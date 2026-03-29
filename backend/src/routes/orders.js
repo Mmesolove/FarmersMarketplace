@@ -2,12 +2,14 @@ const router = require('express').Router();
 const db = require('../db/schema');
 const auth = require('../middleware/auth');
 const validate = require('../middleware/validate');
+const QRCode = require('qrcode');
 const {
   sendPayment,
   getBalance,
   createClaimableBalance,
   createPreorderClaimableBalance,
   claimBalance,
+  generatePaymentLink,
 } = require('../utils/stellar');
 const {
   sendOrderEmails,
@@ -31,15 +33,7 @@ function hasReachedDeliveryDate(preorderDeliveryDate) {
 }
 
 // POST /api/orders - buyer places + pays for an order
-router.post('/', auth, validate.order, async (req, res) => {
-  if (req.user.role !== 'buyer') {
-    return err(res, 403, 'Only buyers can place orders', 'forbidden');
-  }
-
-const { sendPayment, getBalance, createClaimableBalance, claimBalance } = require('../utils/stellar');
-const { sendOrderEmails, sendStatusUpdateEmail, sendLowStockAlert } = require('../utils/mailer');
-const { err } = require('../middleware/error');
-const { getCachedResponse, cacheResponse } = require('../utils/idempotency');
+// NOTE: the main handler is defined below (non-nested) after swagger docs.
 
 /**
  * @swagger
@@ -72,9 +66,10 @@ const { getCachedResponse, cacheResponse } = require('../utils/idempotency');
  *               product_id: { type: integer }
  *               quantity: { type: integer, minimum: 1 }
  *               address_id: { type: integer, description: Optional delivery address ID }
+ *               payment_method: { type: string, enum: [direct, sep7], default: direct }
  *     responses:
  *       200:
- *         description: Order placed and payment successful
+ *         description: Order placed and payment successful or pending sep7 link created
  *         content:
  *           application/json:
  *             schema:
@@ -82,7 +77,7 @@ const { getCachedResponse, cacheResponse } = require('../utils/idempotency');
  *               properties:
  *                 success: { type: boolean }
  *                 orderId: { type: integer }
- *                 status: { type: string, example: paid }
+ *                 status: { type: string }
  *                 txHash: { type: string }
  *                 totalPrice: { type: number }
  *       402:
@@ -96,11 +91,11 @@ const { getCachedResponse, cacheResponse } = require('../utils/idempotency');
  *           application/json:
  *             schema: { $ref: '#/components/schemas/Error' }
  */
-// POST /api/orders
+
 router.post('/', auth, validate.order, async (req, res) => {
   if (req.user.role !== 'buyer') return err(res, 403, 'Only buyers can place orders', 'forbidden');
 
-  const { product_id, address_id, coupon_code } = req.body;
+  const { product_id, address_id, coupon_code, payment_method = 'direct' } = req.body;
   const quantity = parseInt(req.body.quantity, 10);
   if (!product_id || Number.isNaN(quantity) || quantity < 1) {
     return err(res, 400, 'product_id and a positive quantity are required', 'validation_error');
@@ -147,42 +142,21 @@ router.post('/', auth, validate.order, async (req, res) => {
   }
 
   const totalPrice = parseFloat((subtotal - discount).toFixed(7));
-  const balance = await getBalance(buyer.stellar_public_key);
-  const required = totalPrice + 0.00001;
-  if (balance < required) {
-    return res.status(402).json({
-      success: false,
-      message: 'Insufficient XLM balance',
-      code: 'insufficient_balance',
-      required: required.toFixed(7),
-      available: balance.toFixed(7),
-    });
+
+  if (payment_method === 'direct') {
+    const balance = await getBalance(buyer.stellar_public_key);
+    const required = totalPrice + 0.00001;
+    if (balance < required) {
+      return res.status(402).json({
+        success: false,
+        message: 'Insufficient XLM balance',
+        code: 'insufficient_balance',
+        required: required.toFixed(7),
+        available: balance.toFixed(7),
+      });
+    }
   }
 
-  const reserveStock = db.transaction((buyerId, productId, qty, total, addressId) => {
-    const deducted = db.prepare(
-      'UPDATE products SET quantity = quantity - ? WHERE id = ? AND quantity >= ?'
-    ).run(qty, productId, qty);
-
-    if (deducted.changes === 0) throw new Error('Insufficient stock');
-
-    const order = db.prepare(
-      'INSERT INTO orders (buyer_id, product_id, quantity, total_price, status, address_id) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(buyerId, productId, qty, total, 'pending', addressId || null);
-
-    return order.lastInsertRowid;
-  });
-
-  let orderId;
-  try {
-    orderId = reserveStock(req.user.id, product_id, quantity, totalPrice, address_id);
-  } catch (e) {
-    return err(res, 400, e.message, 'insufficient_stock');
-  }
-  if (balance < totalPrice + 0.00001)
-    return res.status(402).json({ success: false, message: 'Insufficient XLM balance', code: 'insufficient_balance', required: (totalPrice + 0.00001).toFixed(7), available: balance.toFixed(7) });
-
-  // Atomic stock decrement
   const { rowCount } = await db.query(
     'UPDATE products SET quantity = quantity - $1 WHERE id = $2 AND quantity >= $1',
     [quantity, product_id]
@@ -195,6 +169,23 @@ router.post('/', auth, validate.order, async (req, res) => {
   );
   const orderId = oRows[0].id;
 
+  if (payment_method === 'sep7') {
+    if (appliedCoupon) {
+      db.prepare('UPDATE coupons SET used_count = used_count + 1 WHERE id = ?').run(appliedCoupon.id);
+    }
+
+    const responseData = {
+      success: true,
+      orderId,
+      status: 'pending',
+      totalPrice,
+      message: 'Order created for SEP-0007 payment',
+    };
+
+    if (idempotencyKey) cacheResponse(idempotencyKey, responseData);
+    return res.json(responseData);
+  }
+
   try {
     let txHash;
     let balanceId = null;
@@ -204,7 +195,6 @@ router.post('/', auth, validate.order, async (req, res) => {
       if (!unlockAtUnix) {
         throw new Error('Invalid pre-order delivery date on product');
       }
-
       const hold = await createPreorderClaimableBalance({
         senderSecret: buyer.stellar_secret_key,
         farmerPublicKey: product.farmer_wallet,
@@ -213,10 +203,7 @@ router.post('/', auth, validate.order, async (req, res) => {
       });
       txHash = hold.txHash;
       balanceId = hold.balanceId;
-
-      db.prepare(
-        'UPDATE orders SET status = ?, stellar_tx_hash = ?, escrow_balance_id = ?, escrow_status = ? WHERE id = ?'
-      ).run('paid', txHash, balanceId, 'funded', orderId);
+      await db.query('UPDATE orders SET status = $1, stellar_tx_hash = $2, escrow_balance_id = $3, escrow_status = $4 WHERE id = $5', ['paid', txHash, balanceId, 'funded', orderId]);
     } else {
       txHash = await sendPayment({
         senderSecret: buyer.stellar_secret_key,
@@ -224,54 +211,35 @@ router.post('/', auth, validate.order, async (req, res) => {
         amount: totalPrice,
         memo: `Order#${orderId}`,
       });
-
-      db.prepare('UPDATE orders SET status = ?, stellar_tx_hash = ? WHERE id = ?')
-        .run('paid', txHash, orderId);
+      await db.query('UPDATE orders SET status = $1, stellar_tx_hash = $2 WHERE id = $3', ['paid', txHash, orderId]);
     }
 
-    const farmer = db.prepare('SELECT id, name, email, stellar_public_key FROM users WHERE id = ?')
-      .get(product.farmer_id);
+    const { rows: fRows } = await db.query('SELECT id, name, email, stellar_public_key FROM users WHERE id = $1', [product.farmer_id]);
+    const farmer = fRows[0];
 
     if (buyer.referred_by && buyer.referral_bonus_sent === 0) {
-      const referrer = db.prepare('SELECT stellar_public_key FROM users WHERE id = ?')
-        .get(buyer.referred_by);
+      const { rows: refRows } = await db.query('SELECT stellar_public_key FROM users WHERE id = $1', [buyer.referred_by]);
       const treasurySecret = process.env.MARKETPLACE_TREASURY_SECRET;
-
-      if (referrer && treasurySecret) {
-        try {
-          await sendPayment({
-            senderSecret: treasurySecret,
-            receiverPublicKey: referrer.stellar_public_key,
-            amount: 1.0,
-            memo: `Referral Bonus: ${buyer.name}`.slice(0, 28),
-          });
-          db.prepare('UPDATE users SET referral_bonus_sent = 1 WHERE id = ?').run(buyer.id);
-        } catch (bonusErr) {
-          console.error('[Referral] Failed to send bonus:', bonusErr.message);
-        }
+      if (refRows[0] && treasurySecret) {
+        sendPayment({ senderSecret: treasurySecret, receiverPublicKey: refRows[0].stellar_public_key, amount: 1.0, memo: `Referral Bonus: ${buyer.name}`.slice(0, 28) })
+          .then(() => db.query('UPDATE users SET referral_bonus_sent = 1 WHERE id = $1', [buyer.id]))
+          .catch((error) => console.error('[Referral] Failed to send bonus:', error.message));
       }
     }
 
     sendOrderEmails({
-      order: {
-        id: orderId,
-        quantity,
-        total_price: totalPrice,
-        stellar_tx_hash: txHash,
-      },
+      order: { id: orderId, quantity, total_price: totalPrice, stellar_tx_hash: txHash },
       product,
       buyer,
       farmer,
     }).catch((mailErr) => console.error('Email notification failed:', mailErr.message));
 
-    const updated = db.prepare(
-      'SELECT quantity, low_stock_threshold, low_stock_alerted FROM products WHERE id = ?'
-    ).get(product_id);
+    const { rows: updRows } = await db.query('SELECT quantity, low_stock_threshold, low_stock_alerted FROM products WHERE id = $1', [product_id]);
+    const updatedProduct = updRows[0];
 
-    if (updated && updated.quantity <= updated.low_stock_threshold && !updated.low_stock_alerted) {
-      db.prepare('UPDATE products SET low_stock_alerted = 1 WHERE id = ?').run(product_id);
-      sendLowStockAlert({ product: { ...product, quantity: updated.quantity }, farmer })
-        .catch((lowStockErr) => console.error('Low-stock alert failed:', lowStockErr.message));
+    if (updatedProduct && updatedProduct.quantity <= updatedProduct.low_stock_threshold && !updatedProduct.low_stock_alerted) {
+      await db.query('UPDATE products SET low_stock_alerted = 1 WHERE id = $1', [product_id]);
+      sendLowStockAlert({ product: { ...product, quantity: updatedProduct.quantity }, farmer }).catch((lowStockErr) => console.error('Low-stock alert failed:', lowStockErr.message));
     }
 
     const responseData = {
@@ -287,71 +255,92 @@ router.post('/', auth, validate.order, async (req, res) => {
     };
 
     if (appliedCoupon) {
-      db.prepare('UPDATE coupons SET used_count = used_count + 1 WHERE id = ?').run(appliedCoupon.id);
+      await db.query('UPDATE coupons SET used_count = used_count + 1 WHERE id = $1', [appliedCoupon.id]);
     }
 
     if (idempotencyKey) cacheResponse(idempotencyKey, responseData);
     return res.json(responseData);
   } catch (e) {
-    db.transaction(() => {
-      db.prepare('UPDATE orders SET status = ? WHERE id = ?').run('failed', orderId);
-      db.prepare('UPDATE products SET quantity = quantity + ? WHERE id = ?').run(quantity, product_id);
-    })();
-
-    if (e.code === 'account_not_found') {
-      return res.status(402).json({
-        success: false,
-        message: 'Please fund your wallet before purchasing',
-        code: 'unfunded_account',
-        orderId,
-      });
-    }
-
-    const errorData = {
-      success: false,
-      message: 'Payment failed: ' + e.message,
-      code: 'payment_failed',
-      orderId,
-    };
-    if (idempotencyKey) cacheResponse(idempotencyKey, errorData);
-    return res.status(402).json(errorData);
-    await db.query('UPDATE orders SET status = $1, stellar_tx_hash = $2 WHERE id = $3', ['paid', txHash, orderId]);
-
-    // Referral bonus
-    if (buyer.referred_by && buyer.referral_bonus_sent === 0) {
-      const { rows: refRows } = await db.query('SELECT stellar_public_key FROM users WHERE id = $1', [buyer.referred_by]);
-      const treasurySecret = process.env.MARKETPLACE_TREASURY_SECRET;
-      if (refRows[0] && treasurySecret) {
-        sendPayment({ senderSecret: treasurySecret, receiverPublicKey: refRows[0].stellar_public_key, amount: 1.0, memo: `Referral Bonus: ${buyer.name}`.slice(0, 28) })
-          .then(() => db.query('UPDATE users SET referral_bonus_sent = 1 WHERE id = $1', [buyer.id]))
-          .catch(e => console.error('[Referral] Failed to send bonus:', e.message));
-      }
-    }
-
-    const { rows: fRows } = await db.query('SELECT id, name, email, stellar_public_key FROM users WHERE id = $1', [product.farmer_id]);
-    sendOrderEmails({ order: { id: orderId, quantity, total_price: totalPrice, stellar_tx_hash: txHash }, product, buyer, farmer: fRows[0] })
-      .catch(e => console.error('Email notification failed:', e.message));
-
-    // Low-stock check
-    const { rows: updRows } = await db.query('SELECT quantity, low_stock_threshold, low_stock_alerted FROM products WHERE id = $1', [product_id]);
-    const updated = updRows[0];
-    if (updated && updated.quantity <= updated.low_stock_threshold && !updated.low_stock_alerted) {
-      await db.query('UPDATE products SET low_stock_alerted = 1 WHERE id = $1', [product_id]);
-      sendLowStockAlert({ product: { ...product, quantity: updated.quantity }, farmer: fRows[0] })
-        .catch(e => console.error('Low-stock alert failed:', e.message));
-    }
-
-    const responseData = { success: true, orderId, status: 'paid', txHash, totalPrice };
-    await cacheResponse(idempotencyKey, responseData);
-    res.json(responseData);
-  } catch (e) {
     await db.query('UPDATE orders SET status = $1 WHERE id = $2', ['failed', orderId]);
     await db.query('UPDATE products SET quantity = quantity + $1 WHERE id = $2', [quantity, product_id]);
-    if (e.code === 'account_not_found')
+
+    if (e.code === 'account_not_found') {
       return res.status(402).json({ success: false, message: 'Please fund your wallet before purchasing', code: 'unfunded_account', orderId });
+    }
+
     const errorData = { success: false, message: 'Payment failed: ' + e.message, code: 'payment_failed', orderId };
-    await cacheResponse(idempotencyKey, errorData);
-    res.status(402).json(errorData);
+    if (idempotencyKey) cacheResponse(idempotencyKey, errorData);
+    return res.status(402).json(errorData);
+  }
+});
+
+router.get('/:id/payment-link', auth, async (req, res) => {
+  const orderId = parseInt(req.params.id, 10);
+  if (Number.isNaN(orderId)) return err(res, 400, 'Invalid order id', 'validation_error');
+
+  const { rows } = await db.query(
+    'SELECT o.*, p.is_preorder, p.preorder_delivery_date, u.stellar_public_key as farmer_wallet FROM orders o JOIN products p ON o.product_id = p.id JOIN users u ON p.farmer_id = u.id WHERE o.id = $1 AND o.buyer_id = $2',
+    [orderId, req.user.id],
+  );
+
+  if (!rows || rows.length === 0) return err(res, 404, 'Order not found', 'not_found');
+  const order = rows[0];
+
+  if (order.status !== 'pending') return err(res, 400, 'Payment link can only be generated for pending orders', 'invalid_order_state');
+
+  const createdAt = new Date(order.created_at);
+  const expiresAt = new Date(createdAt.getTime() + 30 * 60 * 1000);
+
+  if (Date.now() > expiresAt.getTime()) {
+    return res.status(410).json({ success: false, message: 'Payment link has expired', code: 'payment_link_expired' });
+  }
+
+  const paymentLink = generatePaymentLink({
+    destination: order.farmer_wallet,
+    amount: order.total_price,
+    memo: `Order#${order.id}`,
+    memoType: 'text',
+    assetCode: 'XLM',
+  });
+  return res.json({ success: true, orderId: order.id, paymentLink, expiresAt: expiresAt.toISOString() });
+});
+
+router.get('/:id/payment-link/qr', auth, async (req, res) => {
+  const orderId = parseInt(req.params.id, 10);
+  if (Number.isNaN(orderId)) return err(res, 400, 'Invalid order id', 'validation_error');
+
+  const { rows } = await db.query(
+    'SELECT o.*, p.is_preorder, p.preorder_delivery_date, u.stellar_public_key as farmer_wallet FROM orders o JOIN products p ON o.product_id = p.id JOIN users u ON p.farmer_id = u.id WHERE o.id = $1 AND o.buyer_id = $2',
+    [orderId, req.user.id],
+  );
+
+  if (!rows || rows.length === 0) return err(res, 404, 'Order not found', 'not_found');
+  const order = rows[0];
+
+  if (order.status !== 'pending') return err(res, 400, 'Payment link QR is only available for pending orders', 'invalid_order_state');
+
+  const createdAt = new Date(order.created_at);
+  const expiresAt = new Date(createdAt.getTime() + 30 * 60 * 1000);
+
+  if (Date.now() > expiresAt.getTime()) {
+    return res.status(410).json({ success: false, message: 'Payment link has expired', code: 'payment_link_expired' });
+  }
+
+  const paymentLink = generatePaymentLink({
+    destination: order.farmer_wallet,
+    amount: order.total_price,
+    memo: `Order#${order.id}`,
+    memoType: 'text',
+    assetCode: 'XLM',
+  });
+
+  try {
+    const png = await QRCode.toBuffer(paymentLink, { type: 'png', width: 280, margin: 4 });
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.send(png);
+  } catch (e) {
+    return err(res, 500, 'Failed to generate QR code', 'qr_error');
   }
 });
 

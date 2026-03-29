@@ -8,7 +8,7 @@ import { getErrorMessage } from '../utils/errorMessages';
 import { useXlmRate } from '../utils/useXlmRate';
 import StarRating from '../components/StarRating';
 import Spinner from '../components/Spinner';
-import { useTranslation } from 'react-i18next';
+import { useTranslation } from 'react-i18next';\nimport QRCode from 'qrcode.react';
 
 const s = {
   page: { maxWidth: 640, margin: '40px auto', padding: 24 },
@@ -55,6 +55,9 @@ export default function ProductDetail() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
+  const [paymentLinkData, setPaymentLinkData] = useState(null);
+  const [paymentLinkLoading, setPaymentLinkLoading] = useState(false);
+  const [paymentLinkError, setPaymentLinkError] = useState('');
   const { usd } = useXlmRate();
   const [addresses, setAddresses] = useState([]);
   const [selectedAddressId, setSelectedAddressId] = useState(null);
@@ -75,7 +78,7 @@ export default function ProductDetail() {
   const [couponCode, setCouponCode] = useState('');
   const [couponResult, setCouponResult] = useState(null); // { discount, final_total, discount_type, discount_value }
   const [couponError, setCouponError] = useState('');
-  const [couponLoading, setCouponLoading] = useState(false);
+  const [couponLoading, setCouponLoading] = useState(false);\n  const [walletPaymentOpen, setWalletPaymentOpen] = useState(false);\n  const [walletOrderId, setWalletOrderId] = useState(null);\n  const [paymentLink, setPaymentLink] = useState('');\n  const [walletLoading, setWalletLoading] = useState(false);\n  const [walletStatus, setWalletStatus] = useState('pending');
 
   const loadReviews = useCallback(async () => {
     try { const res = await api.getProductReviews(id); setReviews(res.data ?? []); }
@@ -137,29 +140,35 @@ export default function ProductDetail() {
     }
   }
 
-  async function handleBuy() {
+async function handleBuy() {\n    if (!user) return navigate('/login');\n    if (user.role === 'farmer') return setError(t('productDetail.farmersCannotOrder'));\n    if (addresses.length > 0 && !selectedAddressId) return setError(t('productDetail.selectAddress'));\n    setLoading(true);\n    setError('');\n    try {\n      const res = await api.placeOrder({\n        product_id: product.id,\n        quantity: qty,\n        address_id: selectedAddressId || undefined,\n        coupon_code: couponResult ? couponCode.trim() : undefined,\n      });\n      if (useEscrow) {\n        const escrowRes = await api.fundEscrow(res.orderId);\n        setResult({ ...res, escrow: true, balanceId: escrowRes.balanceId });\n      } else {\n        setResult(res);\n      }\n    } catch (e) {\n      setError(getStellarErrorMessage(e) || getErrorMessage(e));\n    } finally {\n      setLoading(false);\n    }\n  }\n\n  async function handleWalletPay() {\n    if (!user) return navigate('/login');\n    setWalletLoading(true);\n    try {\n      const orderRes = await api.placeOrder({\n        product_id: product.id,\n        quantity: qty,\n        address_id: selectedAddressId || undefined,\n        coupon_code: couponResult ? couponCode.trim() : undefined,\n      });\n      const linkRes = await api.getOrderPaymentLink(orderRes.orderId);\n      setWalletOrderId(orderRes.orderId);\n      setPaymentLink(linkRes.paymentLink);\n      setWalletStatus('pending');\n      setWalletPaymentOpen(true);\n      // Poll status\n      const interval = setInterval(async () => {\n        try {\n          const ordersRes = await api.getOrders({ product_id: product.id });\n          const order = ordersRes.data.find(o => o.id === orderRes.orderId);\n          if (order && order.status === 'paid') {\n            setWalletStatus('paid');\n            clearInterval(interval);\n          } else if (order && order.status === 'failed') {\n            setWalletStatus('failed');\n            clearInterval(interval);\n          }\n        } catch {}\n      }, 5000);\n      setTimeout(() => clearInterval(interval), 5 * 60 * 1000); // 5 min\n    } catch (e) {\n      setError(getErrorMessage(e));\n    } finally {\n      setWalletLoading(false);\n    }\n  }
+
+  async function handleGeneratePaymentLink() {
     if (!user) return navigate('/login');
-    if (user.role === 'farmer') return setError(t('productDetail.farmersCannotOrder'));
-    if (addresses.length > 0 && !selectedAddressId) return setError(t('productDetail.selectAddress'));
-    setLoading(true);
-    setError('');
+    if (user.role === 'farmer') return setPaymentLinkError(t('productDetail.farmersCannotOrder'));
+    if (addresses.length > 0 && !selectedAddressId) return setPaymentLinkError(t('productDetail.selectAddress'));
+
+    setPaymentLinkLoading(true);
+    setPaymentLinkError('');
+    setPaymentLinkData(null);
+
     try {
-      const res = await api.placeOrder({
+      const createRes = await api.placeOrder({
         product_id: product.id,
         quantity: qty,
         address_id: selectedAddressId || undefined,
         coupon_code: couponResult ? couponCode.trim() : undefined,
+        payment_method: 'sep7',
       });
-      if (useEscrow) {
-        const escrowRes = await api.fundEscrow(res.orderId);
-        setResult({ ...res, escrow: true, balanceId: escrowRes.balanceId });
-      } else {
-        setResult(res);
-      }
+
+      const linkRes = await api.getOrderPaymentLink(createRes.orderId);
+      setPaymentLinkData({
+        orderId: createRes.orderId,
+        ...linkRes,
+      });
     } catch (e) {
-      setError(getStellarErrorMessage(e) || getErrorMessage(e));
+      setPaymentLinkError(getStellarErrorMessage(e) || getErrorMessage(e));
     } finally {
-      setLoading(false);
+      setPaymentLinkLoading(false);
     }
   }
 
@@ -289,6 +298,16 @@ export default function ProductDetail() {
         <div style={{ fontSize: 13, color: '#888', marginBottom: 20 }}>
           {t('productDetail.inStock', { qty: product.quantity, unit: product.unit })}
         </div>
+        {product.harvest_date && (
+          <div style={{ fontSize: 13, color: '#888', marginBottom: 4 }}>
+            Harvested: {new Date(product.harvest_date).toLocaleDateString()}
+          </div>
+        )}
+        {product.best_before && (
+          <div style={{ fontSize: 13, color: '#888', marginBottom: 4 }}>
+            Best before: {new Date(product.best_before).toLocaleDateString()}
+          </div>
+        )}
 
         <div style={s.row}>
           <label style={{ fontSize: 14 }}>{t('productDetail.quantity')}</label>
@@ -366,11 +385,42 @@ export default function ProductDetail() {
                 {t('productDetail.useEscrow')}
               </label>
             )}
+            {user?.role === 'buyer' && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16, fontSize: 14, cursor: 'pointer' }}>
+                <input type="checkbox" checked={useEscrow} onChange={e => setUseEscrow(e.target.checked)} />
+                {t('productDetail.useEscrow')}
+              </label>
+            )}
             <button style={{ ...s.btn, position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10 }}
               onClick={handleBuy} disabled={loading}>
               {loading && <div className="spinner-sm" style={{ width: 16, height: 16, border: '2px solid rgba(255,255,255,0.3)', borderTopColor: '#fff', borderRadius: '50%', animation: 'spin 0.6s linear infinite' }} />}
               {loading ? t('productDetail.processing') : `${useEscrow ? t('productDetail.payToEscrow') : t('productDetail.buyNow')} · ${total} XLM`}
             </button>
+            <button style={{ ...s.btn, marginTop: 12, background: '#006d77', fontSize: 14 }} onClick={handleGeneratePaymentLink} disabled={paymentLinkLoading || loading}>
+              {paymentLinkLoading ? '...' : 'Pay with Stellar Wallet (SEP-0007)'}
+            </button>
+            {paymentLinkError && <div style={{ ...s.err, marginTop: 8 }}>{paymentLinkError}</div>}
+            {paymentLinkData && (
+              <div style={{ marginTop: 16, padding: 12, border: '1px solid #ddd', borderRadius: 8, background: '#f9fff9' }}>
+                <div style={{ marginBottom: 8, fontWeight: 600 }}>SEP-0007 Payment Link</div>
+                <a href={paymentLinkData.paymentLink} target="_blank" rel="noreferrer" style={{ wordBreak: 'break-all', color: '#1b4332' }}>
+                  {paymentLinkData.paymentLink}
+                </a>
+                <div style={{ marginTop: 8, fontSize: 12, color: '#555' }}>
+                  Expires at: {new Date(paymentLinkData.expiresAt).toLocaleString()}
+                </div>
+                <div style={{ marginTop: 12 }}>
+                  <img
+                    src={api.getOrderPaymentLinkQr(paymentLinkData.orderId)}
+                    alt="Payment link QR"
+                    style={{ width: 220, height: 220, borderRadius: 10, border: '1px solid #e0e0e0' }}
+                  />
+                </div>
+                <button style={{ ...s.btnSm, marginTop: 8 }} onClick={() => navigator.clipboard.writeText(paymentLinkData.paymentLink)}>
+                  Copy payment link
+                </button>
+              </div>
+            )}
             <style>{`@keyframes spin { to { transform: rotate(360deg); } } .spinner-sm { display: inline-block; }`}</style>
           </>
         )}

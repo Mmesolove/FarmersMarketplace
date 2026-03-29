@@ -279,7 +279,8 @@ export const api = {
   getBundleOrders: () => request('/bundles/orders'),
 
   // Product images (multi-image gallery)
-  getProductImages: (productId) => request(`/products/${productId}/images`),
+getProductImages: (productId) => request(`/products/${productId}/images`),
+  getRecommendations: () => request('/recommendations'),
   uploadProductImages: (productId, files) => {
     const form = new FormData();
     files.forEach((f) => form.append("images", f));
@@ -291,7 +292,7 @@ export const api = {
 
   placeOrder:   (body)         => request('/orders', { method: 'POST', body }),
   // params may include: status, page, limit
-  getOrders:    (params = {})  => request(`/orders${toQs(params)}`),
+  getOrderPaymentLink: (id) => request(`/orders/${id}/payment-link`),\n  getOrders:    (params = {})  => request(`/orders${toQs(params)}`),
   getSales:     (params = {})  => request(`/orders/sales${toQs(params)}`),
 
   submitReview: (body)         => request('/reviews', { method: 'POST', body }),
@@ -305,6 +306,8 @@ export const api = {
   searchProducts: (q) => request(`/products/search?q=${encodeURIComponent(q)}`),
 
   placeOrder: (body) => request('/orders', { method: 'POST', body }),
+  getOrderPaymentLink: (orderId) => request(`/orders/${orderId}/payment-link`),
+  getOrderPaymentLinkQr: (orderId) => `/api/orders/${orderId}/payment-link/qr`,
   getOrders: (params = {}) => request(`/orders${toQs(params)}`),
   getSales: (params = {}) => request(`/orders/sales${toQs(params)}`),
   updateOrderStatus: (id, status) => request(`/orders/${id}/status`, { method: 'PATCH', body: { status } }),
