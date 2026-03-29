@@ -77,55 +77,7 @@ function normalizePreorderInput(body) {
  *                       items: { $ref: '#/components/schemas/Product' }
  */
 // GET /api/products - public browse with optional filters
-router.get('/', (req, res) => {
-  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
-  const offset = (page - 1) * limit;
 
-  const { category, minPrice, maxPrice, seller, available = 'true' } = req.query;
-
-  const conditions = [];
-  const countParams = [];
-  const dataParams = [];
-
-  if (available === 'true') conditions.push('p.quantity > 0');
-
-  if (category) {
-    conditions.push('p.category = ?');
-    countParams.push(category);
-    dataParams.push(category);
-  }
-  if (minPrice !== undefined) {
-    const min = parseFloat(minPrice);
-    if (!Number.isNaN(min)) {
-      conditions.push('p.price >= ?');
-      countParams.push(min);
-      dataParams.push(min);
-    }
-  }
-  if (maxPrice !== undefined) {
-    const max = parseFloat(maxPrice);
-    if (!Number.isNaN(max)) {
-      conditions.push('p.price <= ?');
-      countParams.push(max);
-      dataParams.push(max);
-    }
-  }
-  if (seller) {
-    conditions.push('u.name LIKE ?');
-    countParams.push(`%${seller}%`);
-    dataParams.push(`%${seller}%`);
-  }
-
-  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-
-  const total = db.prepare(
-    `SELECT COUNT(*) as count FROM products p JOIN users u ON p.farmer_id = u.id ${where}`
-  ).get(...countParams).count;
-
-  const products = db.prepare(
-    `SELECT p.*, u.id as farmer_id, u.name as farmer_name, u.bio as farmer_bio, u.location as farmer_location, u.avatar_url as farmer_avatar,
-            ROUND(AVG(r.rating), 1) as avg_rating,
 router.get('/', async (req, res) => {
   const page   = Math.max(1, parseInt(req.query.page) || 1);
   const limit  = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));

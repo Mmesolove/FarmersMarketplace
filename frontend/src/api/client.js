@@ -279,7 +279,8 @@ export const api = {
   getBundleOrders: () => request('/bundles/orders'),
 
   // Product images (multi-image gallery)
-  getProductImages: (productId) => request(`/products/${productId}/images`),
+getProductImages: (productId) => request(`/products/${productId}/images`),
+  getRecommendations: () => request('/recommendations'),
   uploadProductImages: (productId, files) => {
     const form = new FormData();
     files.forEach((f) => form.append("images", f));
